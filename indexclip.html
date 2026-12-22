@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#1d1147">
+<title>Mes Clips</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%231d1147'/%3E%3Cpath d='M38 28l36 22-36 22z' fill='%23ffd23f'/%3E%3C/svg%3E">
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:480px;padding:20px;background:#1d1147;color:#fff;font:16px/1.5 system-ui,sans-serif}
+h1{font-size:2.2rem;margin:0 0 16px}
+input,button,.dl{width:100%;padding:14px;margin:6px 0;border-radius:10px;border:0;font:inherit}
+input{background:#fff;color:#111}
+button,.dl{display:block;background:#ffd23f;color:#1d1147;font-weight:700;text-align:center;text-decoration:none}
+button:disabled{opacity:.5}
+article{border-top:2px dashed #7560c4;padding:14px 0}
+video,canvas{width:60%;display:block;margin:8px auto;border-radius:10px}
+video#src{display:none}
+</style>
+</head>
+<body>
+<h1>Mes Clips</h1>
+<input id="key" type="password" placeholder="Ta clé Groq (une seule fois)">
+<input id="file" type="file" accept="video/*">
+<button id="go">Trouver les clips</button>
+<p id="msg" role="status">Choisis une vidéo de 10 minutes maximum.</p>
+<div id="list"></div>
+<canvas id="cv" width="720" height="1280" hidden></canvas>
+<video id="src" playsinline></video>
+<script>
+const $=id=>document.getElementById(id), v=$('src'), API='https://api.groq.com/openai/v1/';
+let audio, dest, busy=false;
+try{$('key').value=localStorage.getItem('groq')||''}catch(e){}
+const say=t=>$('msg').textContent=t;
+
+async function groq(path,body,json){
+  const h={Authorization:'Bearer '+$('key').value.trim()};
+  if(json)h['Content-Type']='application/json';
+  const r=await fetch(API+path,{method:'POST',headers:h,body});
+  if(!r.ok){
+    if(r.status==401)throw Error('Clé Groq incorrecte.');
+    if(r.status==429)throw Error('Limite gratuite atteinte. Réessaie plus tard.');
+    throw Error('Erreur Groq '+r.status);
+  }
+  return r.json();
+}
+
+// Extrait le son seul (WAV mono 16 kHz) pour rester sous la limite d'envoi
+async function toWav(file){
+  const ac=new AudioContext();
+  const buf=await ac.decodeAudioData(await file.arrayBuffer());
+  ac.close();
+  if(buf.duration>630)throw Error('Vidéo trop longue : 10 minutes maximum.');
+  const off=new OfflineAudioContext(1,Math.ceil(buf.duration*16000),16000);
+  const s=off.createBufferSource();s.buffer=buf;s.connect(off.destination);s.start();
+  const d=(await off.startRendering()).getChannelData(0);
+  const w=new DataView(new ArrayBuffer(44+d.length*2));
+  const str=(o,t)=>[...t].forEach((c,i)=>w.setUint8(o+i,c.charCodeAt(0)));
+  str(0,'RIFF');w.setUint32(4,36+d.length*2,true);str(8,'WAVEfmt ');
+  w.setUint32(16,16,true);w.setUint16(20,1,true);w.setUint16(22,1,true);
+  w.setUint32(24,16000,true);w.setUint32(28,32000,true);w.setUint16(32,2,true);w.setUint16(34,16,true);
+  str(36,'data');w.setUint32(40,d.length*2,true);
+  d.forEach((x,i)=>w.setInt16(44+i*2,Math.max(-1,Math.min(1,x))*32767,true));
+  return new Blob([w],{type:'audio/wav'});
+}
+
+$('go').onclick=async()=>{
+  const f=$('file').files[0];
+  if(!$('key').value||!f)return say('Ajoute ta clé et choisis une vidéo.');
+  try{localStorage.setItem('groq',$('key').value.trim())}catch(e){}
+  $('go').disabled=true;$('list').innerHTML='';
+  try{
+    say('Préparation du son…');
+    const form=new FormData();
+    form.append('file',await toWav(f),'son.wav');
+    form.append('model','whisper-large-v3-turbo');
+    form.append('response_format','verbose_json');
+    say('L’IA écoute la vidéo…');
+    const t=await groq('audio/transcriptions',form);
+    const text=t.segments.map(s=>`${Math.floor(s.start)}-${Math.ceil(s.end)} ${s.text.trim()}`).join('\n').slice(0,14000);
+    say('L’IA choisit les meilleurs moments…');
+    const r=await groq('chat/completions',JSON.stringify({
+      model:'openai/gpt-oss-120b',reasoning_effort:'low',response_format:{type:'json_object'},
+      messages:[{role:'user',content:'Voici une transcription horodatée en secondes. Choisis jusqu’à 3 passages captivants et compréhensibles seuls, de 20 à 60 secondes. Réponds en JSON : {"clips":[{"start":0,"end":30,"titre":"titre court en français"}]}\n\n'+text}]
+    }),true);
+    v.src=URL.createObjectURL(f);
+    JSON.parse(r.choices[0].message.content).clips.forEach(show);
+    say('Touche « Créer » sous un clip. Garde l’écran allumé.');
+  }catch(e){say(e.message||'Cette vidéo ne peut pas être lue. Essaie un fichier MP4.')}
+  $('go').disabled=false;
+};
+
+function show(c,n){
+  const a=document.createElement('article'),h=document.createElement('strong'),p=document.createElement('div'),b=document.createElement('button');
+  h.textContent=c.titre;
+  p.textContent=`De ${time(c.start)} à ${time(c.end)}`;
+  b.textContent='Créer';
+  b.onclick=()=>cut(c,n,a,b).catch(()=>{busy=false;say('Découpage impossible. Utilise Chrome.')});
+  a.append(h,p,b);$('list').append(a);
+}
+const time=s=>Math.floor(s/60)+':'+String(Math.floor(s%60)).padStart(2,'0');
+
+// Rejoue le passage et l'enregistre au format vertical (recadrage au centre)
+async function cut(c,n,box,btn){
+  if(busy)return say('Attends la fin du clip en cours.');
+  busy=true;
+  if(!audio){audio=new AudioContext();dest=audio.createMediaStreamDestination();audio.createMediaElementSource(v).connect(dest)}
+  await audio.resume();
+  const cv=$('cv'),g=cv.getContext('2d');
+  v.currentTime=c.start;
+  await new Promise(ok=>v.onseeked=ok);
+  const type=['video/mp4','video/webm'].find(x=>MediaRecorder.isTypeSupported(x));
+  const stream=new MediaStream([...cv.captureStream(30).getTracks(),...dest.stream.getTracks()]);
+  const rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:4e6}),parts=[];
+  rec.ondataavailable=e=>parts.push(e.data);
+  rec.onstop=()=>{
+    const url=URL.createObjectURL(new Blob(parts,{type}));
+    const out=document.createElement('video'),l=document.createElement('a');
+    out.src=url;out.controls=true;
+    l.href=url;l.className='dl';l.textContent='Télécharger';
+    l.download=`clip${n+1}.${type.split('/')[1]}`;
+    cv.hidden=true;box.append(out,l);btn.remove();busy=false;say('Clip prêt.');
+  };
+  cv.hidden=false;box.append(cv);
+  await v.play();rec.start();say('Création du clip…');
+  (function draw(){
+    const w=Math.min(v.videoWidth,v.videoHeight*9/16),h=w*16/9;
+    g.drawImage(v,(v.videoWidth-w)/2,(v.videoHeight-h)/2,w,h,0,0,720,1280);
+    if(v.currentTime<c.end&&!v.ended)requestAnimationFrame(draw);
+    else{v.pause();rec.stop()}
+  })();
+}
+</script>
+</body>
+</html>
